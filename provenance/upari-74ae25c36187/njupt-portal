@@ -1,0 +1,783 @@
+#!/bin/sh
+#
+# njupt-portal -- 南京邮电大学校园网门户 (Dr.COM eportal) 自动认证 (OpenWrt)
+#
+# 认证流程:
+#   1) 用 WAN 口 IP 请求门户配置接口 loadConfig, 取得 program_index / page_index / rcn
+#   2) 用"IP 字符串逐字节异或"得到的密钥加密各参数, 发送登录请求
+#      - 普通参数: 明文 -> 逐字节 XOR 密钥 -> 十六进制
+#      - 账号/密码/UA: 明文 -> base64 -> 逐字节 XOR 密钥 -> 十六进制
+#      - encrypt=1 / v / lang 为明文标记
+#   3) 门户以请求来源 IP 判定被认证的终端, 所以在路由器上跑,
+#      认证的就是路由器 WAN 口地址, 局域网内所有设备跟着上网
+#   4) 若加密请求失败, 可选回退到明文请求
+#
+# 用法:
+#   njupt-portal status     查看网络状态与配置摘要
+#   njupt-portal login      立即认证一次, 打印门户返回的原始响应
+#   njupt-portal logout     注销当前在线会话 (守护进程稍后可能自动登回)
+#   njupt-portal pause      注销并暂停自动认证, 保持离线 (页面「注销」按钮调用)
+#   njupt-portal resume     取消暂停并立即认证 (页面「恢复认证」按钮调用)
+#   njupt-portal selftest   用公开抓包样本校验加密实现
+#   njupt-portal daemon     守护模式: 持续检测, 掉线自动重连 (init 脚本调用)
+#
+# 配置: /etc/config/njupt (UCI)
+#
+
+CONFIG=njupt
+SECTION=main
+TAG=njupt-portal
+
+USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+# ---------------------------------------------------------------- 基础工具
+
+log() {
+	logger -t "$TAG" -p daemon.notice "$*"
+	[ -n "$VERBOSE" ] && echo "$*"
+}
+
+err() {
+	logger -t "$TAG" -p daemon.err "$*"
+	echo "$*" >&2
+}
+
+# 既写 syslog, 又输出到 stdout (供 LuCI 页面与 CLI 显示结论)。
+# daemon 模式下 procd 会把 stdout 再收进 syslog, 故用 quiet=1 抑制 echo 避免重复行。
+note() {
+	logger -t "$TAG" -p daemon.notice "$*"
+	[ "$quiet" = "1" ] || echo "$*"
+}
+
+cfg() { # cfg <option> <default>
+	local v
+	v=$(uci -q get "$CONFIG.$SECTION.$1")
+	[ -n "$v" ] && printf '%s' "$v" || printf '%s' "$2"
+}
+
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+
+# 取字符串每个字节的十进制值 (路由器上无 od, 用 hexdump)
+bytes_of() { printf '%s' "$1" | hexdump -v -e '/1 "%u "'; }
+
+# 密钥 = IP 字符串所有字节异或的结果
+ip_key() {
+	local k=0 b
+	for b in $(bytes_of "$1"); do
+		k=$(( k ^ b ))
+	done
+	printf '%d' "$k"
+}
+
+# 逐字节异或后转小写十六进制
+xor_hex() { # xor_hex <key十进制> <字符串>
+	local k="$1" out="" b
+	for b in $(bytes_of "$2"); do
+		out="$out$(printf '%02x' "$(( b ^ k ))")"
+	done
+	printf '%s' "$out"
+}
+
+rand_num() { # 500-9999 的随机数
+	printf '%d' "$(( ( $(date +%s) + $$ ) % 9500 + 500 ))"
+}
+
+# ---------------------------------------------------------------- 配置读取
+
+read_config() {
+	host=$(cfg portal_host "p.njupt.edu.cn")
+	portal_ip=$(cfg portal_ip "")
+	http_port=$(cfg http_port "801")
+	https_port=$(cfg https_port "802")
+	wan_dev=$(cfg wan_device "wan")
+	force_ip=$(cfg force_ip "")
+	username=$(cfg username "")
+	password=$(cfg password "")
+	carrier=$(cfg carrier "none")
+	check_url=$(cfg check_url "http://connect.rom.miui.com/generate_204")
+	check_expect=$(cfg check_expect "204")
+	check_interval=$(cfg check_interval "30")
+	fail_interval=$(cfg fail_interval "300")
+	timeout=$(cfg timeout "10")
+	force_mac=$(cfg wlan_user_mac "auto")
+	fallback_plaintext=$(cfg fallback_plaintext "1")
+	methods=$(cfg methods "encrypted,plaintext_full,plaintext_min,acsetting")
+
+	# 夜间关闭: 在指定时段的指定星期内暂停认证
+	night_enable=$(cfg night_enable "0")
+	night_start=$(cfg night_start "23:30")
+	night_end=$(cfg night_end "07:00")
+	night_days=$(cfg night_days "0,1,2,3,4")
+	night_logout=$(cfg night_logout "0")
+	# 手动暂停: 由页面「注销」按钮或 CLI pause 落盘, 优先级高于夜间关闭
+	paused=$(cfg paused "0")
+	# 统一成空格分隔, 兼容 UCI 列表(list night_days '0')与逗号写法
+	night_days=$(printf '%s' "$night_days" | tr ',' ' ')
+
+	case "$carrier" in
+		none|"") suffix="" ;;
+		cmcc)    suffix="@cmcc" ;;   # 中国移动
+		njxy)    suffix="@njxy" ;;   # 中国电信
+		*)       suffix="@$carrier" ;;
+	esac
+}
+
+creds_ok() {
+	case "$username" in
+		""|CHANGE_ME*|*CHANGE_ME*) return 1 ;;
+	esac
+	case "$password" in
+		""|CHANGE_ME*|*CHANGE_ME*) return 1 ;;
+	esac
+	return 0
+}
+
+# ---------------------------------------------------------------- 夜间关闭
+#
+# 在 night_start ~ night_end 时段内、且当天属于 night_days 列出的星期时暂停认证。
+# 跨午夜时(例如 23:30-07:00), 凌晨那一段归属"前一天"的星期,
+# 所以"周日到周四的 23:30 断网"就是 night_days=0,1,2,3,4 (0=周日)。
+
+night_day_enabled() {
+	local d
+	for d in $night_days; do
+		[ "$d" = "$1" ] && return 0
+	done
+	return 1
+}
+
+# 当前是星期几(0=周日)和时刻(HHMM)。
+# 环境变量 NJUPTPORTAL_FAKE_NOW 可注入固定值(如 "0 2330")用于测试。
+now_dow_hm() {
+	if [ -n "$NJUPTPORTAL_FAKE_NOW" ]; then
+		printf '%s' "$NJUPTPORTAL_FAKE_NOW"
+		return 0
+	fi
+	printf '%s %s' "$(date +%w)" "$(date +%H%M)"
+}
+
+in_night_window() {
+	local dow now_hm s e
+
+	[ "$night_enable" = "1" ] || return 1
+
+	set -- $(now_dow_hm)
+	dow="$1"                         # 0=周日, 1=周一 ... 6=周六
+	now_hm="$2"                      # 例如 2330
+	s=$(printf '%s' "$night_start" | tr -cd '0-9')
+	e=$(printf '%s' "$night_end" | tr -cd '0-9')
+	[ ${#s} -eq 4 ] || return 1
+	[ ${#e} -eq 4 ] || return 1
+
+	if [ "$s" -le "$e" ]; then
+		# 不跨午夜, 例如 01:00-06:00
+		night_day_enabled "$dow" || return 1
+		[ "$now_hm" -ge "$s" ] && [ "$now_hm" -lt "$e" ]
+		return $?
+	fi
+
+	# 跨午夜, 例如 23:30-07:00
+	if [ "$now_hm" -ge "$s" ]; then
+		night_day_enabled "$dow" && return 0
+		return 1
+	fi
+	if [ "$now_hm" -lt "$e" ]; then
+		dow=$(( (dow + 6) % 7 ))     # 归属前一天
+		night_day_enabled "$dow" && return 0
+		return 1
+	fi
+	return 1
+}
+
+# 把 0-6 的星期列表转成中文, 便于日志和状态显示
+night_days_text() {
+	local d out=""
+	for d in $night_days; do
+		case "$d" in
+			0) out="$out 周日" ;;
+			1) out="$out 周一" ;;
+			2) out="$out 周二" ;;
+			3) out="$out 周三" ;;
+			4) out="$out 周四" ;;
+			5) out="$out 周五" ;;
+			6) out="$out 周六" ;;
+		esac
+	done
+	printf '%s' "${out# }"
+}
+
+# ---------------------------------------------------------------- 网络工具
+
+# 门户 IP 固定时直接用 IP 连接(不查 DNS, 不怕 fake-ip / DNS 劫持),
+# 连不通则自动退回按域名解析。
+resolve_args() {
+	[ -n "$portal_ip" ] || return 0
+	printf -- '--resolve %s:%s:%s --resolve %s:%s:%s' \
+		"$host" "$https_port" "$portal_ip" "$host" "$http_port" "$portal_ip"
+}
+
+req() { # req <url> [curl 额外参数...]
+	local url="$1" r
+	shift
+	r=$(curl -sk -m "$timeout" $(resolve_args) "$@" "$url" 2>/dev/null)
+	if [ -z "$r" ] && [ -n "$portal_ip" ]; then
+		r=$(curl -sk -m "$timeout" "$@" "$url" 2>/dev/null)
+	fi
+	printf '%s' "$r"
+}
+
+fetch() { req "$1"; }
+
+detect_ip() {
+	local ip
+	if [ -n "$force_ip" ]; then
+		printf '%s' "$force_ip"
+		return 0
+	fi
+	ip=$(ip -4 -o addr show dev "$wan_dev" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1)
+	[ -n "$ip" ] || ip=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
+	printf '%s' "$ip"
+}
+
+http_code() { curl -s -o /dev/null -m "$timeout" -w '%{http_code}' "$1" 2>/dev/null; }
+
+detect_mac() { # 终端 MAC, 12 位十六进制; auto = 取 WAN 口真实 MAC
+	local m
+	if [ -n "$force_mac" ] && [ "$force_mac" != "auto" ]; then
+		printf '%s' "$force_mac"
+		return 0
+	fi
+	m=$(ip link show "$wan_dev" 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p' | head -1)
+	m=$(printf '%s' "$m" | tr -d ':')
+	[ -n "$m" ] || m="000000000000"
+	printf '%s' "$m"
+}
+
+is_online() {
+	local c
+	c=$(http_code "$check_url")
+	[ -n "$c" ] && [ "$c" = "$check_expect" ]
+}
+
+# ---------------------------------------------------------------- 门户交互
+
+# 查询门户记录的在线会话 (status 用), 结果放入 OL_ACCT / OL_TIME / OL_LONG / OL_MAC
+online_info() {
+	local r mac
+	mac=$(detect_mac | tr 'a-z' 'A-Z')
+	r=$(fetch "https://$host:$https_port/eportal/portal/online_list?callback=drOL&user_account=&user_password=&wlan_user_mac=$mac&wlan_user_ip=$(b64 "$(detect_ip)")&wlan_user_ipv6=&jsVersion=4.5&v=$(rand_num)&lang=zh")
+	case "$r" in
+		*'"result":1'*) ;;
+		*) return 1 ;;
+	esac
+	OL_ACCT=$(printf '%s' "$r" | sed -n 's/.*"user_account":"\([^"]*\)".*/\1/p' | head -1)
+	OL_TIME=$(printf '%s' "$r" | sed -n 's/.*"online_time":"\([^"]*\)".*/\1/p' | head -1)
+	OL_LONG=$(printf '%s' "$r" | sed -n 's/.*"time_long":"\([^"]*\)".*/\1/p' | head -1)
+	OL_MAC=$(printf '%s' "$r" | sed -n 's/.*"online_mac":"\([^"]*\)".*/\1/p' | head -1)
+	return 0
+}
+
+# 取门户配置, 结果放入 PROG_INDEX / PAGE_INDEX / RCN
+portal_config() {
+	local ip resp
+	ip=$(detect_ip)
+	[ -n "$ip" ] || { err "无法获取 WAN 口 IP"; return 1; }
+
+	resp=$(fetch "https://$host:$https_port/eportal/portal/page/loadConfig?program_index=&wlan_vlan_id=0&wlan_user_ip=$(b64 "$ip")&wlan_user_ipv6=&wlan_user_ssid=&wlan_user_areaid=&wlan_ac_ip=&wlan_ap_mac=000000000000&gw_id=000000000000&callback=dr_cfg&v=$(rand_num)&lang=zh")
+	[ -n "$resp" ] || { err "loadConfig 无响应 (门户不可达?)"; return 1; }
+
+	PROG_INDEX=$(printf '%s' "$resp" | sed -n 's/.*"program_index":"\([^"]*\)".*/\1/p' | head -1)
+	PAGE_INDEX=$(printf '%s' "$resp" | sed -n 's/.*"page_index":"\([^"]*\)".*/\1/p' | head -1)
+	RCN=$(printf '%s' "$resp" | sed -n 's/.*"rcn":"\([^"]*\)".*/\1/p' | head -1)
+	return 0
+}
+
+# 解析登录响应: 0=成功 1=失败
+parse_login_result() {
+	local resp="$1" msg
+	case "$resp" in
+		*'"result":1'*|*'"result":"ok"'*|*'"result":"1"'*) return 0 ;;
+	esac
+	msg=$(printf '%s' "$resp" | sed -n 's/.*"msg":"\([^"]*\)".*/\1/p' | head -1)
+	[ -n "$msg" ] || msg="${resp%%\?*}"
+	err "门户返回: ${msg:-无响应}"
+	return 1
+}
+
+# 加密协议登录
+login_encrypted() {
+	local key cb acct ip p q
+
+	ip=$(detect_ip)
+	[ -n "$ip" ] || { err "无法获取 WAN 口 IP"; return 1; }
+	key=$(ip_key "$ip")
+	cb="dr$(rand_num)"
+	acct=",0,${username}${suffix}"
+
+	q="callback=$(xor_hex "$key" "$cb")"
+	q="$q&login_method=$(xor_hex "$key" 1)"
+	q="$q&is_base64encode=$(xor_hex "$key" 1)"
+	q="$q&user_account=$(xor_hex "$key" "$(b64 "$acct")")"
+	q="$q&user_password=$(xor_hex "$key" "$(b64 "$password")")"
+	q="$q&wlan_user_ip=$(xor_hex "$key" "$ip")"
+	q="$q&wlan_user_ipv6="
+	q="$q&wlan_user_mac=$(xor_hex "$key" "$(detect_mac)")"
+	q="$q&wlan_vlan_id=$(xor_hex "$key" 0)"
+	q="$q&wlan_ac_ip=&wlan_ac_name=&authex_enable="
+	q="$q&jsVersion=$(xor_hex "$key" "4.5")"
+	q="$q&terminal_type=$(xor_hex "$key" 1)"
+	q="$q&lang=$(xor_hex "$key" "zh-cn")"
+	q="$q&user_agent=$(xor_hex "$key" "$(b64 "$USER_AGENT")")"
+	q="$q&enable_r3=$(xor_hex "$key" 0)"
+	q="$q&mac_type=$(xor_hex "$key" 0)"
+	q="$q&rcn=$(xor_hex "$key" "$RCN")"
+	q="$q&operate=$(xor_hex "$key" "portal_login")"
+	q="$q&business_type=$(xor_hex "$key" 1)"
+	q="$q&program_index=$(xor_hex "$key" "$PROG_INDEX")"
+	q="$q&page_index=$(xor_hex "$key" "$PAGE_INDEX")"
+	q="$q&encrypt=1&v=$(rand_num)&lang=zh"
+
+	p=$(fetch "https://$host:$https_port/eportal/portal/login?$q")
+	[ -n "$p" ] || { err "登录请求无响应"; return 1; }
+	log "加密登录响应: $p"
+	parse_login_result "$p"
+}
+
+# 明文协议登录: 全字段 (门户脚本 page_data_encrypt=0 时使用)
+login_plain_full() {
+	local acct ip p
+	acct=",0,${username}${suffix}"
+	ip=$(detect_ip)
+
+	p=$(req "https://$host:$https_port/eportal/portal/login" -G \
+		--data-urlencode "callback=dr$(rand_num)" \
+		--data-urlencode "login_method=1" \
+		--data-urlencode "user_account=$acct" \
+		--data-urlencode "user_password=$password" \
+		--data-urlencode "wlan_user_ip=$ip" \
+		--data-urlencode "wlan_user_ipv6=" \
+		--data-urlencode "wlan_user_mac=$(detect_mac)" \
+		--data-urlencode "wlan_vlan_id=0" \
+		--data-urlencode "wlan_ac_ip=" \
+		--data-urlencode "wlan_ac_name=" \
+		--data-urlencode "authex_enable=" \
+		--data-urlencode "jsVersion=4.5" \
+		--data-urlencode "terminal_type=1" \
+		--data-urlencode "lang=zh-cn" \
+		--data-urlencode "user_agent=$USER_AGENT" \
+		--data-urlencode "enable_r3=0" \
+		--data-urlencode "mac_type=0" \
+		--data-urlencode "rcn=$RCN" \
+		--data-urlencode "operate=portal_login" \
+		--data-urlencode "business_type=1" \
+		--data-urlencode "program_index=$PROG_INDEX" \
+		--data-urlencode "page_index=$PAGE_INDEX" \
+		--data-urlencode "v=$(rand_num)" \
+		--data-urlencode "lang=zh" 2>/dev/null)
+	[ -n "$p" ] || { err "明文全字段请求无响应"; return 1; }
+	log "明文(全字段)响应: $p"
+	parse_login_result "$p"
+}
+
+# 明文协议登录: 精简字段 (早期版本 / 其他客户端常用)
+login_plain_min() {
+	local acct ip p
+	acct=",0,${username}${suffix}"
+	ip=$(detect_ip)
+
+	p=$(req "http://$host:$http_port/eportal/portal/login" -G \
+		--data-urlencode "callback=dr$(rand_num)" \
+		--data-urlencode "login_method=1" \
+		--data-urlencode "user_account=$acct" \
+		--data-urlencode "user_password=$password" \
+		--data-urlencode "wlan_user_ip=$ip" \
+		--data-urlencode "wlan_user_mac=$(detect_mac)" \
+		--data-urlencode "terminal_type=1" \
+		--data-urlencode "lang=zh-cn" \
+		--data-urlencode "jsVersion=4.1.3" \
+		--data-urlencode "v=$(rand_num)" 2>/dev/null)
+	[ -n "$p" ] || { err "明文登录请求无响应"; return 1; }
+	log "明文(精简)响应: $p"
+	parse_login_result "$p"
+}
+
+# 经典 Dr.COM 表单接口 (门户自身页面声明的 authloginpath)
+login_acsetting() {
+	local acct p msg
+	acct="${username}${suffix}"
+
+	p=$(req "http://$host:$http_port/eportal/?c=ACSetting&a=Login&url=drappall" \
+		-d "DDDDD=$acct" --data-urlencode "upass=$password" \
+		-d 'R1=0' -d 'R2=0' -d 'R3=0' -d 'R6=0' -d 'para=00' \
+		-d '0MKKey=123456' -d 'buttonClicked=4' -d 'err_flag=0' -d 'err_msg=' 2>/dev/null)
+	[ -n "$p" ] || { err "ACSetting 请求无响应"; return 1; }
+
+	msg=$(printf '%s' "$p" | sed -n "s/.*msga='\([^']*\)'.*/\1/p" | head -1)
+	log "ACSetting 响应: ${msg:-未知}"
+	case "$p" in
+		*Dr.COMWebLoginID_3.htm*) return 0 ;;   # 成功页
+	esac
+	[ -z "$msg" ] && return 0
+	err "ACSetting 返回: $msg"
+	return 1
+}
+
+do_login() {
+	local m
+	if ! creds_ok; then
+		err "未配置账号或密码, 请编辑 /etc/config/njupt"
+		return 2
+	fi
+
+	portal_config || return 1
+	if [ "$fallback_plaintext" = "0" ]; then
+		methods="encrypted"
+	fi
+
+	for m in $(printf '%s' "$methods" | tr ',' ' '); do
+		case "$m" in
+			encrypted)      login_encrypted  && return 0 ;;
+			plaintext_full) login_plain_full && return 0 ;;
+			plaintext_min)  login_plain_min  && return 0 ;;
+			acsetting)      login_acsetting  && return 0 ;;
+			*)              log "忽略未知认证方式: $m" ;;
+		esac
+		log "认证方式 $m 未成功"
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------- 自检
+
+cmd_selftest() {
+	local sample_ip="10.161.178.215" key ok=0
+	key=$(ip_key "$sample_ip")
+	echo "样本 IP  : $sample_ip"
+	echo "计算密钥 : $key (期望 17)"
+	[ "$key" = "17" ] || { echo "  !! 密钥计算错误"; ok=1; }
+
+	check_case() { # check_case <值> <期望hex>
+		local got
+		got=$(xor_hex "$key" "$1")
+		if [ "$got" = "$2" ]; then
+			printf '  [OK]   %-14s -> %s\n' "$1" "$got"
+		else
+			printf '  [FAIL] %-14s -> %s (期望 %s)\n' "$1" "$got" "$2"
+			ok=1
+		fi
+	}
+	echo "对照公开抓包样本 (request_sample):"
+	check_case "1"              "20"
+	check_case "0"              "21"
+	check_case "10.161.178.215" "20213f2027203f2026293f232024"
+	check_case "000000000000"   "212121212121212121212121"
+	check_case "zh-cn"          "6b793c727f"
+	check_case "portal_login"   "617e6365707d4e7d7e76787f"
+	check_case "4.5"            "253f24"
+	check_case "zh"             "6b79"
+
+	[ "$ok" -eq 0 ] && echo "自检通过: 加密实现与门户样本一致" || echo "自检失败"
+	return "$ok"
+}
+
+# ---------------------------------------------------------------- 子命令
+
+cmd_status() {
+	read_config
+	echo "账号       : ${username:-<未设置>}${suffix}"
+	echo "运营商     : $carrier"
+	echo "门户       : https://$host:$https_port/eportal/portal/login"
+	echo "WAN IP     : $(detect_ip)"
+	echo "检测地址   : $check_url (期望 $check_expect)"
+	echo "检测间隔   : ${check_interval}s, 失败退避 ${fail_interval}s"
+	if [ "$night_enable" = "1" ]; then
+		echo "夜间关闭   : 启用 ${night_start}-${night_end} ($(night_days_text))"
+		if in_night_window; then
+			echo "            当前处于关闭时段, 认证已暂停"
+		else
+			echo "            当前不在关闭时段"
+		fi
+	else
+		echo "夜间关闭   : 未启用"
+	fi
+	if [ "$paused" = "1" ]; then
+		echo "手动暂停   : 是 (已注销并保持离线; 页面点「恢复认证」或 njupt-portal resume)"
+	else
+		echo "手动暂停   : 否"
+	fi
+	if is_online; then
+		echo "认证状态   : 在线"
+	else
+		echo "认证状态   : 离线/需要认证"
+		if portal_config; then
+			echo "门户配置   : 可达 (program_index=$PROG_INDEX rcn=$RCN)"
+		else
+			echo "门户配置   : 不可达"
+		fi
+	fi
+	if online_info; then
+		echo "在线会话   : 账号 $OL_ACCT, MAC $OL_MAC"
+		echo "             上线时间 $OL_TIME, 已在线 ${OL_LONG}s"
+	fi
+}
+
+cmd_login() {
+	read_config
+	is_online && echo "提示: 当前似乎已在线, 仍会发送一次认证请求用于验证账号。"
+	if do_login; then
+		echo "认证成功"
+		sleep 2
+		is_online && echo "复检: 网络已连通" || echo "复检: 门户已接受, 但探测未通过"
+	else
+		echo "认证失败 (详见上面的门户返回)"
+		return 1
+	fi
+}
+
+# 注销当前终端 (换账号/换密码后重新认证前必须先注销)
+#
+# 返回 0 = 已确认掉线; 1 = 门户未确认注销或注销后网络仍可达。
+# 调用方 cmd_relogin 与夜间 night_logout 都不检查返回值, 故收紧退出码是安全的。
+#
+# 注意: 即使 is_online 为假也照常发注销请求 —— 门户记录里可能存在
+# "会话还在、探测却已不通"的僵死态(2026-09-15 16:08 出现过), 那种状态必须能被注销掉,
+# 否则 relogin 换账号会卡在「认证操作非本机终端」。
+cmd_logout() {
+	local r confirmed=0 was_online=0 i
+
+	[ -n "$host" ] || read_config
+	is_online && was_online=1
+
+	r=$(curl -s -m "$timeout" $(resolve_args) \
+		"http://$host:$http_port/eportal/?c=ACSetting&a=Logout&ver=1.0" 2>/dev/null)
+	case "$r" in
+		*"Logout succeed"*|*"logout succeed"*)
+			confirmed=1
+			;;
+	esac
+
+	if [ "$confirmed" = "0" ]; then
+		log "门户未确认注销, 尝试备用接口"
+		fetch "https://$host:$https_port/eportal/portal/wifidog/disconnect?callback=drLO&wlan_user_ip=$(detect_ip)&wlan_user_mac=$(detect_mac)&jsVersion=4.5&v=$(rand_num)" >/dev/null
+	fi
+
+	# 复查: 门户确认注销后网络应随即不通。宁可报失败, 也不谎报成功。
+	for i in 1 2; do
+		sleep 2
+		if ! is_online; then
+			if [ "$was_online" = "1" ]; then
+				note "已注销当前在线会话"
+			else
+				note "当前已是离线状态"
+			fi
+			return 0
+		fi
+	done
+
+	err "注销后网络仍然可达, 判定注销未生效"
+	return 1
+}
+
+# 注销并暂停自动认证: 保持离线, 直到 resume 或页面点「恢复认证」
+#
+# 必须先落盘 paused=1 再注销: 否则注销后到落盘前的那几秒里,
+# 守护进程可能刚好跑到 is_online 失败分支而抢先重新登录。
+cmd_pause() {
+	read_config
+	if [ "$paused" != "1" ]; then
+		uci set "$CONFIG.$SECTION.paused=1"
+		uci commit "$CONFIG"
+		paused=1
+	fi
+	cmd_logout
+}
+
+# 取消暂停并立即认证
+cmd_resume() {
+	read_config
+	if [ "$paused" != "0" ]; then
+		uci set "$CONFIG.$SECTION.paused=0"
+		uci commit "$CONFIG"
+		paused=0
+	fi
+
+	# 已经在线就直接报成功, 免得被门户的 AC999 / 非本机终端 误判成失败
+	if is_online; then
+		note "已恢复自动认证 (当前已在线)"
+		return 0
+	fi
+	do_login
+}
+
+# 注销 + 用当前配置重新认证 (修改账号/密码/运营商后使用)
+cmd_relogin() {
+	read_config
+	is_online || log "当前未在线, 直接认证"
+	cmd_logout
+	sleep 3
+	do_login
+}
+
+# LuCI 页面用的单行 JSON 状态
+cmd_json() {
+	local running=0 online=0
+	read_config
+	ubus call service list 2>/dev/null | grep -q '"njupt-portal"' && running=1
+	is_online && online=1
+
+	printf '{"enabled":"%s","running":"%s","online":"%s","paused":"%s","account":"%s%s","carrier":"%s","wan_ip":"%s","check_interval":"%s","fail_interval":"%s","methods":"%s","portal":"%s:%s"' \
+		"$(cfg enabled 1)" "$running" "$online" "$paused" "$username" "$suffix" "$carrier" \
+		"$(detect_ip)" "$check_interval" "$fail_interval" "$methods" "$host" "$https_port"
+
+	if [ "$night_enable" = "1" ]; then
+		if in_night_window; then
+			printf ',"night_enable":"1","night_now":"1","night_start":"%s","night_end":"%s","night_days":"%s","night_days_text":"%s"' \
+				"$night_start" "$night_end" "$night_days" "$(night_days_text)"
+		else
+			printf ',"night_enable":"1","night_now":"0","night_start":"%s","night_end":"%s","night_days":"%s","night_days_text":"%s"' \
+				"$night_start" "$night_end" "$night_days" "$(night_days_text)"
+		fi
+	else
+		printf ',"night_enable":"0","night_now":"0","night_start":"%s","night_end":"%s","night_days":"%s"' \
+			"$night_start" "$night_end" "$night_days"
+	fi
+
+	if online_info; then
+		printf ',"session_account":"%s","session_mac":"%s","session_time":"%s","session_long":"%s"' \
+			"$OL_ACCT" "$OL_MAC" "$OL_TIME" "$OL_LONG"
+	fi
+	printf '}\n'
+}
+
+cmd_logs() {
+	local n="${1:-40}"
+	logread 2>/dev/null | grep "$TAG" | tail -n "$n"
+}
+
+# 查看夜间关闭状态与当前是否处于关闭时段
+cmd_night() {
+	read_config
+	if [ "$night_enable" != "1" ]; then
+		echo "夜间关闭: 未启用"
+		return 0
+	fi
+	echo "夜间关闭: 启用 ${night_start}-${night_end} ($(night_days_text))"
+	if [ "$night_logout" = "1" ]; then
+		echo "         进入时段时主动注销会话"
+	fi
+	if in_night_window; then
+		echo "当前状态: 处于关闭时段, 认证已暂停"
+		return 0
+	fi
+	echo "当前状态: 不在关闭时段"
+}
+
+cmd_daemon() {
+	local state="" fails=0 warned=0
+	quiet=1		# 见 note(): 避免 stdout 被 procd 收进 syslog 造成重复行
+	sleep 10
+	log "守护进程启动"
+
+	while :; do
+		read_config
+
+		# 未配置账号密码时只提示一次, 避免刷日志
+		if ! creds_ok; then
+			if [ "$warned" != "1" ]; then
+				err "尚未配置账号密码, 请在 LuCI 页面或 /etc/config/njupt 中填写"
+				warned=1
+			fi
+			sleep "$check_interval"
+			continue
+		fi
+		warned=0
+
+		# 手动暂停: 用户显式注销并要求保持离线, 优先级高于夜间关闭
+		if [ "$paused" = "1" ]; then
+			if [ "$state" != "paused" ]; then
+				log "已暂停自动认证(手动注销), 不再尝试登录"
+				state="paused"
+				fails=0
+			fi
+			sleep "$check_interval"
+			continue
+		fi
+		if [ "$state" = "paused" ]; then
+			log "已恢复自动认证"
+			state=""
+		fi
+
+		# 夜间关闭时段: 暂停认证; 若开启 night_logout 则同时注销让网络断开
+		if in_night_window; then
+			if [ "$state" != "night" ]; then
+				log "进入夜间关闭时段 (${night_start}-${night_end}, $(night_days_text)), 暂停认证"
+				state="night"
+				fails=0
+				if [ "$night_logout" = "1" ]; then
+					cmd_logout
+				fi
+			fi
+			sleep "$check_interval"
+			continue
+		fi
+		if [ "$state" = "night" ]; then
+			log "夜间关闭时段结束, 恢复认证"
+			state=""
+		fi
+
+		if is_online; then
+			if [ "$state" != "online" ]; then
+				log "网络在线"
+				state="online"
+			fi
+			fails=0
+			sleep "$check_interval"
+			continue
+		fi
+
+		if [ "$state" != "offline" ]; then
+			log "网络离线, 准备认证"
+			state="offline"
+		fi
+
+		if do_login; then
+			sleep 3
+			if is_online; then
+				log "认证成功"
+				state="online"
+				fails=0
+				sleep "$check_interval"
+				continue
+			fi
+			err "门户接受但网络仍不通"
+		else
+			fails=$(( fails + 1 ))
+			err "认证失败 (连续 $fails 次)"
+		fi
+
+		# 失败几次后放慢, 避免账号被门户临时锁定
+		if [ "$fails" -ge 3 ]; then
+			sleep "$fail_interval"
+		else
+			sleep "$check_interval"
+		fi
+	done
+}
+
+case "$1" in
+	status)   cmd_status ;;
+	login)    VERBOSE=1; cmd_login ;;
+	selftest) cmd_selftest ;;
+	json)     cmd_json ;;
+	logs)     shift; cmd_logs "$@" ;;
+	night)    cmd_night ;;
+	logout)   cmd_logout ;;
+	pause)    cmd_pause ;;
+	resume)   cmd_resume ;;
+	relogin)  VERBOSE=1; cmd_relogin ;;
+	daemon)   cmd_daemon ;;
+	*)
+		echo "用法: $0 {status|json|logs|night|login|logout|pause|resume|relogin|selftest|daemon}"
+		exit 1
+		;;
+esac

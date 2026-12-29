@@ -1,0 +1,4 @@
+repo=Upari/NJUPT-Campus-Network-Auto-Login-Openwrt-
+commit=74ae25c361875c45ca6969644eb7318e6bbaa1ef
+date=2026-10-16T08:22:32Z
+message=fix: compare unpacked package content in CI

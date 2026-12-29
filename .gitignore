@@ -1,0 +1,34 @@
+# ============================================================
+# Credentials, personal runtime files & logs — NEVER commit!
+# ============================================================
+njupt-wired-auto-login/njupt_autologin.conf
+**/njupt_autologin.conf
+**/config.json
+**/*.local
+
+# Ops runtime state, logs, pause markers, machine-specific python path
+njupt-wired-auto-login/ops/runtime.json
+njupt-wired-auto-login/ops/supervisor-state.json*
+njupt-wired-auto-login/ops/supervisor.log*
+njupt-wired-auto-login/ops/AUTO_LOGIN_PAUSED.txt*
+njupt-wired-auto-login/ops/*.tmp-*
+njupt-wired-auto-login/ops/temp/
+
+# Large binary installers / zip archives (hashes pinned in provenance/SHA256SUMS.txt)
+provenance/*.exe
+provenance/*.zip
+runtime/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS / Editor
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

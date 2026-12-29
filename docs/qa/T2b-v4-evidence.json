@@ -1,0 +1,68 @@
+{
+  "at": "2026-12-29 21:00:20",
+  "default_route_ip_to_portal": "28.0.0.1",
+  "flclash_tun_active": true,
+  "before": {
+    "result": 1,
+    "msg": "获取用户在线信息成功！",
+    "total": 1,
+    "online_time": "2026-12-29 20:59:14",
+    "online_ip": "10.130.229.8",
+    "online_mac": "345a60cc90e2",
+    "time_long": "64"
+  },
+  "internet_before": {
+    "status": 204,
+    "final_url": "http://connect.rom.miui.com/generate_204",
+    "len": 0
+  },
+  "logout": {
+    "status": 200,
+    "seconds": 0.031,
+    "snippet": "<html><head>\n<script language=\"javascript\"><!--Dr.COMWebLoginID_2.htm-->\n</script></head>\n<body>\nLogout succeed.\n</body>\n</html>"
+  },
+  "after_logout": {
+    "result": 0,
+    "msg": "获取用户在线信息数据为空！",
+    "total": 0
+  },
+  "internet_after_logout": {
+    "error": "RemoteDisconnected('Remote end closed connection without response')"
+  },
+  "recovery_seconds_from_logout": 55.36,
+  "after_auto_recovery": {
+    "result": 1,
+    "msg": "获取用户在线信息成功！",
+    "total": 1,
+    "online_time": "2026-12-29 21:01:12",
+    "online_ip": "10.130.229.8",
+    "online_mac": "345a60cc90e2",
+    "time_long": "3"
+  },
+  "internet_after_recovery": {
+    "status": 204,
+    "final_url": "http://connect.rom.miui.com/generate_204",
+    "len": 0
+  },
+  "supervisor_state": {
+    "schemaVersion": 1,
+    "failures": 0,
+    "paused": false,
+    "pauseReason": null,
+    "pausedAt": null,
+    "nextEligibleAt": null,
+    "lastFailureAt": null,
+    "lastSuccessAt": "2026-12-29T13:01:16.612Z",
+    "lastCompletedAt": "2026-12-29T13:01:16.612Z",
+    "lastDecision": "login_verified",
+    "inflight": null
+  },
+  "supervisor_log_tail": [
+    "2026-12-29T13:01:15.391Z diag phase=once stream=stdout [21:01:15] 探测: 链路通·未认证 (网关 10.10.244.11 可达但外网不通（未认证）)",
+    "2026-12-29T13:01:15.391Z diag phase=once stream=stdout [21:01:15] 尝试登录 ***",
+    "2026-12-29T13:01:15.391Z diag phase=once stream=stdout [21:01:15] 登录: 登录成功（新版 ePortal）",
+    "2026-12-29T13:01:16.611Z diag phase=test stream=stdout 在线: [URL已隐去] -> 404",
+    "{\"kind\":\"summary\",\"ts\":\"2026-12-29T13:01:16.627Z\",\"decision\":\"login_verified\",\"exitCode\":0,\"testExitCode\":0,\"durationMs\":16875,\"timedOut\":false,\"onceTimedOut\":false,\"testTimedOut\":false,\"failures\":0,\"nextEligibleAt\":null,\"paused\":false,\"pauseReason\":null}"
+  ],
+  "T2b_PASS": true
+}

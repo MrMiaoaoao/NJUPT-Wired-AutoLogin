@@ -1,0 +1,311 @@
+--- njupt_autologin.py.orig
++++ njupt_autologin.py
+@@ -18,10 +18,15 @@
+   - 成功/失败以返回 JSON 的 result / ret_code 判定（result=1 成功）
+ """
+ import argparse
++import base64
++import ctypes
++import http.client
+ import json
+ import os
++import random
+ import re
+ import socket
++import struct
+ import subprocess
+ import sys
+ import time
+@@ -228,35 +233,273 @@
+         sock.close()
+ 
+ 
++_PORTAL_USER_AGENT = (
++    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
++    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
++)
++
++
++def _rand_num():
++    """生成 500..9999 随机整数（用于 JSONP callback 与防缓存参数 v）。"""
++    return random.randint(500, 9999)
++
++
++def _normalize_mac(mac):
++    """归一化并校验 12 位小写十六进制 MAC；非法返回空串。"""
++    if not isinstance(mac, str):
++        return ""
++    cleaned = re.sub(r"[:\-\s]", "", mac).lower()
++    return cleaned if re.fullmatch(r"[0-9a-f]{12}", cleaned) else ""
++
++
++def _win_ipv4_addrs():
++    """枚举 Windows 本机有效 IPv4 地址（ctypes 调用 iphlpapi.GetIpAddrTable，零子进程）。"""
++    if not sys.platform.startswith("win"):
++        return []
++    try:
++        fn = ctypes.windll.iphlpapi.GetIpAddrTable
++        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
++                       ctypes.c_bool]
++        fn.restype = ctypes.c_ulong
++        size = ctypes.c_ulong(0)
++        rc = fn(None, ctypes.byref(size), False)
++        if rc != 122 or size.value < 4:
++            return []
++        buf = None
++        for _ in range(2):
++            if size.value < 4:
++                return []
++            buf = ctypes.create_string_buffer(size.value)
++            rc = fn(buf, ctypes.byref(size), False)
++            if rc == 0:
++                break
++            if rc != 122:
++                return []
++        if rc != 0 or buf is None or size.value < 4:
++            return []
++        raw = buf.raw[:min(size.value, len(buf))]
++        if len(raw) < 4:
++            return []
++        count = struct.unpack_from("<I", raw, 0)[0]
++        if 4 + count * 24 > len(raw):
++            return []
++        addrs = []
++        seen = set()
++        for i in range(count):
++            off = 4 + i * 24
++            addr_int = struct.unpack_from("<I", raw, off)[0]
++            # MIB_IPADDRROW (24B): dwAddr(+0), dwIndex(+4), dwMask(+8),
++            # dwBCastAddr(+12), dwReasmSize(+16), unused1(+20), wType(+22).
++            wtype = struct.unpack_from("<H", raw, off + 22)[0]
++            if wtype & (0x0008 | 0x0040):
++                continue
++            ip = socket.inet_ntoa(struct.pack("<I", addr_int))
++            if ip == "0.0.0.0" or ip in seen:
++                continue
++            seen.add(ip)
++            addrs.append(ip)
++        return addrs
++    except Exception:
++        return []
++
++
++def _resolve_campus_ip(host, port, timeout=3):
++    """解析本机校园网源 IP；当 10.x 网关默认路由被 TUN 劫持时，从本机 10.x IPv4 中探测可达地址。"""
++    ip = _local_ip(host, port) or ""
++    if host.startswith("10.") and not ip.startswith("10."):
++        probe_timeout = min(timeout, 3)
++        for cand in _win_ipv4_addrs():
++            if not cand.startswith("10."):
++                continue
++            try:
++                with socket.create_connection(
++                        (host, int(port)), timeout=probe_timeout,
++                        source_address=(cand, 0)):
++                    return cand
++            except OSError:
++                continue
++        return ""
++    return ip
++
++
++class _BoundHTTPHandler(urllib.request.HTTPHandler):
++    """强制绑定源 IPv4 地址的 HTTPHandler（绕过 TUN 虚拟网卡默认路由）。"""
++
++    def __init__(self, source_ip):
++        super().__init__()
++        self._source_address = (source_ip, 0)
++
++    def http_open(self, req):
++        return self.do_open(http.client.HTTPConnection, req,
++                            source_address=self._source_address)
++
++
++class _BoundHTTPSHandler(urllib.request.HTTPSHandler):
++    """强制绑定源 IPv4 地址的 HTTPSHandler（保留 TLS context）。"""
++
++    def __init__(self, source_ip, context=None, check_hostname=None):
++        super().__init__(context=context, check_hostname=check_hostname)
++        self._source_address = (source_ip, 0)
++
++    def https_open(self, req):
++        return self.do_open(http.client.HTTPSConnection, req,
++                            context=self._context,
++                            source_address=self._source_address)
++
++
++def _bound_no_proxy_opener(source_ip):
++    """构造禁用代理且绑定 source_address=(source_ip, 0) 的 opener。"""
++    return urllib.request.build_opener(
++        urllib.request.ProxyHandler({}),
++        _BoundHTTPHandler(source_ip),
++        _BoundHTTPSHandler(source_ip),
++    )
++
++
++def _sanitize_config_val(val):
++    """安全格式化 loadConfig 异常字段值（防日志伪造与误触发凭据关键词）。"""
++    if val is None or isinstance(val, (bool, int)):
++        return str(val)
++    if isinstance(val, float):
++        return repr(val)[:24]
++    if isinstance(val, str):
++        if val == "":
++            return "<empty>"
++        if re.fullmatch(r"[0-9A-Za-z_.:-]{1,24}", val):
++            return val
++        return "<str>"
++    return "<%s>" % type(val).__name__
++
++
++def _load_portal_config(opener, origin, ip, timeout):
++    """同源请求 page/loadConfig 并执行严格 fail-closed 校验。返回 (cfg_dict, err_msg)。"""
++    cfg_url = origin + "/eportal/portal/page/loadConfig"
++    ip_b64 = base64.b64encode(ip.encode("ascii")).decode("ascii")
++    params = [
++        ("program_index", ""),
++        ("wlan_vlan_id", "0"),
++        ("wlan_user_ip", ip_b64),
++        ("wlan_user_ipv6", ""),
++        ("wlan_user_ssid", ""),
++        ("wlan_user_areaid", ""),
++        ("wlan_ac_ip", ""),
++        ("wlan_ap_mac", "000000000000"),
++        ("gw_id", "000000000000"),
++        ("callback", "dr_cfg"),
++        ("v", str(_rand_num())),
++        ("lang", "zh"),
++    ]
++    full = cfg_url + "?" + urllib.parse.urlencode(params)
++    headers = {
++        "User-Agent": _PORTAL_USER_AGENT,
++        "Accept-Encoding": "identity",
++        "Referer": origin + "/",
++    }
++    try:
++        with opener.open(urllib.request.Request(full, headers=headers),
++                         timeout=timeout) as resp:
++            status = resp.getcode()
++            if status is not None and status != 200:
++                return None, "门户配置请求失败: HTTP %d" % status
++            body = decode(resp.read(65536))
++    except urllib.error.HTTPError as exc:
++        return None, "门户配置请求失败: HTTP %d" % exc.code
++    except Exception as exc:
++        err = _safe_err(exc)
++        if any(w in err for w in ("账号", "密码", "运营商")):
++            err = exc.__class__.__name__
++        return None, "门户配置请求失败: %s" % err
++    try:
++        obj = strip_jsonp(body)
++    except Exception:
++        return None, "门户配置解析失败"
++    if not isinstance(obj, dict):
++        return None, "门户配置解析失败"
++    code = obj.get("code")
++    if not ((type(code) is int and code == 1) or code == "1"):
++        return None, "门户配置异常: code=%s" % _sanitize_config_val(code)
++    data = obj.get("data")
++    if not isinstance(data, dict):
++        return None, "门户配置缺少 data 对象"
++    for field in ("program_index", "page_index"):
++        val = data.get(field)
++        if not isinstance(val, str) or not val.strip():
++            return None, "门户配置缺少有效字段: %s" % field
++    if "rcn" not in data or not isinstance(data["rcn"], str):
++        return None, "门户配置缺少有效字段: rcn"
++    for field in ("captcha_enable", "en_md5", "enable_r3"):
++        if field not in data:
++            return None, "门户配置不支持当前明文模式: %s=missing" % field
++        val = data[field]
++        if not ((type(val) is int and val == 0) or val == "0"):
++            return None, "门户配置不支持当前明文模式: %s=%s" % (
++                field, _sanitize_config_val(val))
++    return {
++        "program_index": data["program_index"],
++        "page_index": data["page_index"],
++        "rcn": data["rcn"],
++    }, ""
++
++
+ def login(username, password, gateway=None, timeout=10,
+           prefix=",0,", mac="000000000000"):
+     """新版 ePortal JSONP 登录。返回 (ok, 说明)。"""
++    norm_mac = _normalize_mac(mac)
++    if not norm_mac:
++        return False, "终端 MAC 配置无效"
+     url = _api_url(gateway)
+-    host, port = _gateway_hostport(url)
+-    ip = _local_ip(host, port)
++    parsed = urllib.parse.urlsplit(url)
++    try:
++        parsed_port = parsed.port
++    except ValueError:
++        return False, "网关地址格式无效"
++    if parsed.scheme not in ("http", "https") or not parsed.netloc:
++        return False, "网关地址格式无效"
++    origin = "%s://%s" % (parsed.scheme, parsed.netloc)
++    host = parsed.hostname or ""
++    port = parsed_port or (443 if parsed.scheme == "https" else 80)
++    ip = _resolve_campus_ip(host, port, timeout)
+     if not ip or ip == "0.0.0.0":
++        if host.startswith("10."):
++            return False, "无法确定本机校园网 IP（当前默认路由可能指向虚拟网卡）"
+         return False, "无法确定本机校园网 IP（请确认网线已连接）"
+-    params = {
+-        "callback": "jsonpReturn",
+-        "login_method": "1",
+-        "user_account": str(prefix or "") + username,
+-        "user_password": password,
+-        "wlan_user_ip": ip,
+-        "wlan_user_ipv6": "",
+-        "wlan_user_mac": (mac or "000000000000").replace(":", "").lower(),
+-        "wlan_ac_ip": "",
+-        "wlan_ac_name": "",
+-        "jsVersion": "4.1.3",
+-        "terminal_type": "1",
+-        "lang": "zh",
+-    }
+-    referer = "http://%s:%d/" % (host, port) if host else ""
++    opener = _bound_no_proxy_opener(ip)
++    cfg, cfg_err = _load_portal_config(opener, origin, ip, timeout)
++    if not cfg:
++        return False, cfg_err
++    params = [
++        ("callback", "dr%d" % _rand_num()),
++        ("login_method", "1"),
++        ("user_account", str(prefix or "") + username),
++        ("user_password", password),
++        ("wlan_user_ip", ip),
++        ("wlan_user_ipv6", ""),
++        ("wlan_user_mac", norm_mac),
++        ("wlan_vlan_id", "0"),
++        ("wlan_ac_ip", ""),
++        ("wlan_ac_name", ""),
++        ("authex_enable", ""),
++        ("jsVersion", "4.5"),
++        ("terminal_type", "1"),
++        ("lang", "zh-cn"),
++        ("user_agent", _PORTAL_USER_AGENT),
++        ("enable_r3", "0"),
++        ("mac_type", "0"),
++        ("rcn", cfg["rcn"]),
++        ("operate", "portal_login"),
++        ("business_type", "1"),
++        ("program_index", cfg["program_index"]),
++        ("page_index", cfg["page_index"]),
++        ("v", str(_rand_num())),
++        ("lang", "zh"),
++    ]
++    referer = origin + "/"
+     full = url + ("&" if "?" in url else "?") + \
+         urllib.parse.urlencode(params)
+-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
++    headers = {"User-Agent": _PORTAL_USER_AGENT,
+                "Accept-Encoding": "identity", "Referer": referer}
+     try:
+-        with _no_proxy_opener().open(
++        with opener.open(
+                 urllib.request.Request(full, headers=headers),
+                 timeout=timeout) as resp:
+             body = decode(resp.read(65536))

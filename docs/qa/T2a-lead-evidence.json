@@ -1,0 +1,43 @@
+{
+  "at": "2026-12-29 19:45:07",
+  "before": {
+    "result": 1,
+    "msg": "获取用户在线信息成功！",
+    "total": 1,
+    "online_time": "2026-12-29 16:09:45",
+    "online_ip": "10.130.229.8",
+    "online_mac": "345a60cc90e2",
+    "time_long": "12917"
+  },
+  "logout": {
+    "status": 200,
+    "seconds": 0.03,
+    "snippet": "<html><head>\n<script language=\"javascript\"><!--Dr.COMWebLoginID_2.htm-->\n</script></head>\n<body>\nLogout succeed.\n</body>\n</html>"
+  },
+  "after_logout": {
+    "result": 0,
+    "msg": "获取用户在线信息数据为空！",
+    "total": 0
+  },
+  "internet_after_logout": {
+    "status": 200,
+    "final_url": "http://connect.rom.miui.com/generate_204"
+  },
+  "upstream_once": {
+    "exit": 0,
+    "seconds": 0.2,
+    "stdout": "[19:45:08] 探测: 链路通·未认证 (http://www.baidu.com/generate_204 被劫持到认证页)\r\n[19:45:08] 尝试登录 1225****@njxy\r\n[19:45:08] 登录: 登录失败: 认证出现异常！\r\n",
+    "stderr": ""
+  },
+  "after_login": {
+    "result": 0,
+    "msg": "获取用户在线信息数据为空！",
+    "total": 0
+  },
+  "internet_after_login": {
+    "status": 200,
+    "final_url": "http://connect.rom.miui.com/generate_204"
+  },
+  "T2a_PASS": false,
+  "note": "T2a FAILED: unmodified upstream --once returned 认证出现异常 and stayed offline. Network was restored by the USER manually (online_time 2026-12-29 19:45:54); a lead emergency request returned AC999 and is not credited. Emergency script deleted; not in deliverable."
+}
